@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Microphone check</title>
+<script src="https://sdk.minepi.com/pi-sdk.js"></script>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.45 system-ui, sans-serif; margin: 0; padding: 16px; max-width: 640px; margin-inline: auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 17px; margin: 24px 0 8px; }
+  p { margin: 6px 0; }
+  button, .filebtn { font: inherit; padding: 12px 16px; border-radius: 10px; border: 1px solid #8886; background: #2563eb; color: #fff; width: 100%; margin: 6px 0; display: block; text-align: center; box-sizing: border-box; }
+  button:disabled { opacity: .5; }
+  .secondary { background: transparent; color: inherit; }
+  .result { padding: 8px 10px; border-radius: 8px; background: #8881; margin: 6px 0; word-break: break-word; font-size: 14px; }
+  .ok { border-left: 4px solid #16a34a; } .bad { border-left: 4px solid #dc2626; } .wait { border-left: 4px solid #a3a3a3; }
+  audio { width: 100%; margin: 6px 0; }
+  iframe { width: 100%; height: 150px; border: 1px solid #8886; border-radius: 8px; }
+  textarea { width: 100%; height: 190px; font: 12px/1.4 ui-monospace, monospace; box-sizing: border-box; }
+  .small { font-size: 13px; opacity: .75; }
+  body.framed { padding: 8px; } body.framed h1, body.framed .top-only { display: none; }
+</style>
+</head>
+<body>
+<h1>Microphone check</h1>
+<p class="small top-only">Nothing you record leaves this phone. Do the three tests in order, then send back the results at the bottom.</p>
+
+<h2 class="top-only">Test 1: record directly</h2>
+<button id="rec">Record 3 seconds</button>
+<div id="recResult" class="result wait">Not run yet.</div>
+<audio id="recAudio" controls hidden></audio>
+
+<div class="top-only">
+<h2>Test 2: phone recorder</h2>
+<label class="filebtn" for="file">Open the phone's recorder</label>
+<input id="file" type="file" accept="audio/*" capture hidden>
+<div id="fileResult" class="result wait">Not run yet.</div>
+<audio id="fileAudio" controls hidden></audio>
+
+<h2>Test 3: inside a frame</h2>
+<p class="small">Pi Browser shows apps inside a frame. Press Record in each box.</p>
+<p class="small">Frame with microphone allowed:</p>
+<iframe id="f1" allow="microphone" title="Frame with microphone allowed"></iframe>
+<p class="small">Frame with nothing allowed:</p>
+<iframe id="f2" title="Frame with nothing allowed"></iframe>
+
+<h2>Results</h2>
+<textarea id="out" readonly></textarea>
+<button id="copy" class="secondary">Copy results</button>
+<button id="share" class="secondary">Share results</button>
+</div>
+
+<script>
+(function () {
+  var framed = new URLSearchParams(location.search).has('frame');
+  var label = new URLSearchParams(location.search).get('frame') || 'top';
+  if (framed) document.body.classList.add('framed');
+
+  var R = { where: label };
+  var $ = function (id) { return document.getElementById(id); };
+
+  function set(el, cls, text) { el.className = 'result ' + cls; el.textContent = text; }
+
+  function report() {
+    if (framed) { try { parent.postMessage({ micCheck: true, label: label, data: R }, '*'); } catch (e) {} return; }
+    $('out').value = JSON.stringify(R, null, 1);
+  }
+
+  function pickMime() {
+    if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return '';
+    var types = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus', 'audio/wav'];
+    R.supportedTypes = types.filter(function (t) { return MediaRecorder.isTypeSupported(t); });
+    return R.supportedTypes[0] || '';
+  }
+
+  // Environment
+  R.userAgent = navigator.userAgent;
+  R.secureContext = window.isSecureContext;
+  R.insideFrame = window.self !== window.top;
+  R.hasMediaDevices = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+  R.hasMediaRecorder = !!window.MediaRecorder;
+  pickMime();
+  R.piSdkLoaded = !!window.Pi;
+
+  if (navigator.permissions && navigator.permissions.query) {
+    navigator.permissions.query({ name: 'microphone' }).then(function (s) { R.permissionState = s.state; report(); })
+      .catch(function (e) { R.permissionState = 'query failed: ' + e.name; report(); });
+  } else { R.permissionState = 'permissions API missing'; }
+
+  if (window.Pi && !framed) {
+    try {
+      Pi.init({ version: '2.0' });
+      Pi.nativeFeaturesList().then(function (f) { R.piNativeFeatures = f; report(); })
+        .catch(function (e) { R.piNativeFeatures = 'error: ' + (e && e.message || e); report(); });
+    } catch (e) { R.piNativeFeatures = 'init error: ' + e.message; }
+  }
+
+  // Test 1: getUserMedia + MediaRecorder
+  $('rec').addEventListener('click', function () {
+    var btn = $('rec'), out = $('recResult');
+    if (!R.hasMediaDevices) { R.direct = 'FAIL: no mediaDevices.getUserMedia'; set(out, 'bad', R.direct); return report(); }
+    btn.disabled = true; set(out, 'wait', 'Asking for the microphone...');
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      if (!window.MediaRecorder) {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        R.direct = 'PARTIAL: microphone granted, but MediaRecorder is missing';
+        set(out, 'bad', R.direct); btn.disabled = false; return report();
+      }
+      var mime = pickMime(), chunks = [];
+      var rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+      rec.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
+      rec.onerror = function (e) { R.direct = 'FAIL: recorder error ' + (e.error && e.error.name); set(out, 'bad', R.direct); report(); };
+      rec.onstop = function () {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        var blob = new Blob(chunks, { type: rec.mimeType || mime });
+        R.direct = (blob.size > 0 ? 'OK' : 'FAIL: empty recording') + ': ' + blob.size + ' bytes, ' + (blob.type || 'unknown type');
+        set(out, blob.size > 0 ? 'ok' : 'bad', R.direct + (blob.size > 0 ? '. Play it back to check you can hear yourself.' : ''));
+        var a = $('recAudio'); a.src = URL.createObjectURL(blob); a.hidden = false;
+        btn.disabled = false; report();
+      };
+      set(out, 'wait', 'Recording... say something.');
+      rec.start();
+      setTimeout(function () { if (rec.state !== 'inactive') rec.stop(); }, 3000);
+    }).catch(function (e) {
+      R.direct = 'FAIL: ' + e.name + ': ' + e.message;
+      set(out, 'bad', R.direct); btn.disabled = false; report();
+    });
+  });
+
+  if (framed) { report(); return; }
+
+  // Test 2: file input with capture
+  $('file').addEventListener('change', function () {
+    var f = this.files && this.files[0], out = $('fileResult');
+    if (!f) { R.fileInput = 'FAIL: no file returned'; set(out, 'bad', R.fileInput); return report(); }
+    R.fileInput = 'OK: ' + f.size + ' bytes, ' + (f.type || 'unknown type') + ', ' + f.name;
+    set(out, 'ok', R.fileInput + '. Play it back to check.');
+    var a = $('fileAudio'); a.src = URL.createObjectURL(f); a.hidden = false; report();
+  });
+
+  // Test 3: frames
+  R.frames = {};
+  window.addEventListener('message', function (e) {
+    if (e.data && e.data.micCheck) { R.frames[e.data.label] = e.data.data.direct || 'not run yet'; R.frames[e.data.label + '_permission'] = e.data.data.permissionState; report(); }
+  });
+  var base = location.pathname;
+  $('f1').src = base + '?frame=allowed';
+  $('f2').src = base + '?frame=plain';
+
+  $('copy').addEventListener('click', function () {
+    var t = $('out'); t.select();
+    var done = function () { $('copy').textContent = 'Copied'; };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t.value).then(done, function () { document.execCommand('copy'); done(); });
+    else { document.execCommand('copy'); done(); }
+  });
+  $('share').addEventListener('click', function () {
+    var text = $('out').value;
+    if (window.Pi && Pi.openShareDialog) { try { Pi.openShareDialog('Microphone check results', text); return; } catch (e) {} }
+    if (navigator.share) navigator.share({ title: 'Microphone check results', text: text }).catch(function () {});
+    else $('share').textContent = 'Sharing not available, use Copy';
+  });
+
+  report();
+})();
+</script>
+</body>
+</html>
